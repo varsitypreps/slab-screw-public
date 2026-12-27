@@ -1,0 +1,79 @@
+name: macOS
+
+on:
+  push:
+    branches: [ main, master, "cursor/**" ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        run: cmake --build build --config Release --parallel --target SlabScrew_AU SlabScrew_VST3 SlabScrewTests
+
+      - name: Run DSP tests
+        run: |
+          TEST_BIN=$(find build -name SlabScrewTests -type f -perm +111 | head -n 1)
+          echo "Running ${TEST_BIN}"
+          test -n "${TEST_BIN}"
+          "${TEST_BIN}"
+
+      - name: Locate AU
+        id: au
+        run: |
+          AU_PATH=$(find build -name "Slab Screw.component" -o -name "*.component" | head -n 1)
+          echo "path=${AU_PATH}" >> "$GITHUB_OUTPUT"
+          echo "Found AU at ${AU_PATH}"
+          lipo -info "${AU_PATH}/Contents/MacOS/"* || lipo -info "${AU_PATH}/Contents/MacOS/Slab Screw"
+
+      - name: Verify universal AU
+        run: |
+          AU_BIN=$(find "${{ steps.au.outputs.path }}/Contents/MacOS" -type f | head -n 1)
+          lipo -info "${AU_BIN}"
+          lipo -info "${AU_BIN}" | grep -q "arm64"
+          lipo -info "${AU_BIN}" | grep -q "x86_64"
+
+      - name: Ad-hoc sign AU
+        run: codesign --force --deep --sign - "${{ steps.au.outputs.path }}"
+
+      - name: Install AU for auval
+        run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          cp -R "${{ steps.au.outputs.path }}" "$HOME/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+
+      - name: auval
+        run: auval -v aufx Slb2 SlbA
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist/au dist/vst3
+          cp -R "${{ steps.au.outputs.path }}" dist/au/
+          VST3_PATH=$(find build -name "*.vst3" | head -n 1)
+          cp -R "${VST3_PATH}" dist/vst3/
+          codesign --force --deep --sign - dist/vst3/*.vst3 || true
+
+      - name: Upload Slab-Screw-AU
+        uses: actions/upload-artifact@v4
+        with:
+          name: Slab-Screw-AU
+          path: dist/au
+
+      - name: Upload Slab-Screw-VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: Slab-Screw-VST3
+          path: dist/vst3
